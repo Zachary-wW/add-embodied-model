@@ -4,10 +4,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from check_registration import run_static_registration_check
-from evidence import eligible_receipt
-from fingerprint import check_base_paths_clean, compute_transplant_fingerprint
-from round_state import pending_repairs
-from schema import CheckPlan, CheckReceipt, TaskConfig, read_json, utc_now_iso
+from runtime import (
+    CheckPlan,
+    CheckReceipt,
+    TaskConfig,
+    check_base_paths_clean,
+    compute_plan_digest,
+    compute_tree_fingerprint,
+    count_attempts,
+    ensure_contained_path,
+    latest_attempt,
+    read_json,
+    utc_now_iso,
+    write_text_atomic,
+)
 
 
 @dataclass
@@ -36,65 +46,145 @@ class AuditSummary:
 
 
 def generate_audit_report(run_root: Path) -> AuditSummary:
-    task = TaskConfig.from_dict(read_json(run_root / 'task.json'))
-    plan = CheckPlan.from_dict(read_json(run_root / 'check-plan.json'))
+    task = TaskConfig.from_dict(read_json(run_root / "task.json"))
+    plan = CheckPlan.from_dict(read_json(run_root / "check-plan.json"))
     if Path(task.run_root).resolve() != run_root.resolve():
-        raise ValueError('task run_root identity mismatch')
-    current_fp = compute_transplant_fingerprint(task.transplant_path)
+        raise ValueError("task run_root identity mismatch")
+
+    current_fp = compute_tree_fingerprint(task.transplant_path)
+    current_plan_digest = compute_plan_digest(plan)
     base_clean, dirty = check_base_paths_clean(task)
     static = run_static_registration_check(task)
-    audits = []
-    cache = {}
+
+    audits: list[GateAudit] = []
     for spec in plan.checks:
-        eligible = eligible_receipt(task, spec.check_id, cache)
-        receipt = eligible.receipt
-        audits.append(GateAudit(spec.check_id, spec.required, spec.enabled, eligible.latest.attempt,
-                                eligible.latest.status, eligible.status,
-                                receipt.transplant_fingerprint == current_fp if receipt else None,
-                                eligible.message, receipt))
-    repairs = pending_repairs(run_root)
-    ready = base_clean and static.passed and not repairs and all(a.effective_status == 'pass' for a in audits if a.required)
-    lines = [f'# Embodied Model Adaptation Verification Report: `{task.model}`', '',
-             f'- **Verdict**: **{"READY FOR PR" if ready else "NOT READY FOR PR"}**',
-             f'- Generated UTC: `{utc_now_iso()}`',
-             f'- Trust: `trust_mode: {task.trust_mode}`. Local adapter evidence, not cryptographic attestation or independent acceptance.',
-             f'- Scope: `{task.scope}`. Max repair rounds: `{task.max_rounds}`. Pending repairs: `{repairs}`.',
-             f'- Target: `{task.transplant_path}`. Live code: `{current_fp}`.',
-             f'- BASE unchanged since prepare: `{"YES" if base_clean else "NO (DIRTY)"}`.',
-             f'- Initial Git dirty BASE repositories: `{[s.path for s in task.base_repo_snapshots if s.dirty_files]}`.',
-             f'- Mutated BASE repositories: `{dirty}`.',
-             f'- Live static recheck: `{"PASS" if static.passed else "FAIL"}`.',
-             '- CLI reservations/checks control the repair ledger. They do not prevent arbitrary same-user source edits.',
-             '- Asset binding identifies declared paths and configuration files, not all large weights or dataset bytes.',
-             '', '## Tolerance Policy', '']
-    train = next((a for a in audits if a.check_id == 'train_loss'), None)
+        latest = latest_attempt(run_root, spec.check_id)
+        receipt = latest.receipt
+        if receipt is None:
+            effective = latest.status
+            fp_match = None
+            msg = f"latest attempt is {latest.status}" if latest.attempt is not None else "not run"
+        else:
+            fp_match = receipt.transplant_fingerprint == current_fp
+            plan_match = (not receipt.plan_digest) or (receipt.plan_digest == current_plan_digest)
+            if not receipt.base_clean:
+                effective, msg = "fail", f"receipt recorded BASE mutation: {receipt.dirty_base_paths}"
+            elif not fp_match:
+                effective, msg = "stale", "STALE: target code changed since this check ran"
+            elif not plan_match:
+                effective, msg = "stale", "STALE: check-plan acceptance criteria changed since this check ran"
+            else:
+                effective, msg = receipt.status, receipt.message
+        audits.append(GateAudit(
+            check_id=spec.check_id,
+            required=spec.required,
+            enabled=spec.enabled,
+            attempt=latest.attempt,
+            receipt_status=latest.status,
+            effective_status=effective,
+            fingerprint_match=fp_match,
+            message=msg,
+            receipt=receipt,
+        ))
+
+    ready = base_clean and static.passed and all(a.effective_status == "pass" for a in audits if a.required)
+    train_attempts = count_attempts(run_root, "train_loss")
+
+    lines = [
+        f"# Embodied Model Adaptation Verification Report: `{task.model}`",
+        "",
+        f"- **Verdict**: **{'READY FOR PR' if ready else 'NOT READY FOR PR'}**",
+        f"- Generated UTC: `{utc_now_iso()}`",
+        f"- Trust mode: `trust_mode: {task.trust_mode}` (local workspace verification)",
+        f"- Scope: `{task.scope}` | Max alignment rounds: `{task.max_rounds}` (train_loss attempts: `{train_attempts}`)",
+        f"- Target: `{task.transplant_path}` (`{current_fp}`)",
+        f"- BASE unchanged since prepare: `{'YES' if base_clean else 'NO (DIRTY)'}`",
+        f"- Initial Git dirty BASE repos: `{[s.path for s in task.base_repo_snapshots if s.dirty_files]}`",
+        f"- Mutated BASE repos: `{dirty}`",
+        f"- Live static recheck: `{'PASS' if static.passed else 'FAIL'}`",
+    ]
+    if static.violations:
+        lines.append("- Static violations:")
+        lines.extend(f"  - {v}" for v in static.violations)
+
+    lines.extend(["", "## Tolerance Policy", ""])
+    train = next((a for a in audits if a.check_id == "train_loss"), None)
     metrics = train.receipt.metrics if train and train.receipt else {}
-    tol = metrics.get('loss_tol', plan.loss_tol)
+    tol = metrics.get("loss_tol", plan.loss_tol)
     if tol is not None:
-        lines.append(f'- **Policy**: **USER OVERRIDE (`--loss-tol {tol}`)**. Maximum pairwise absolute delta across repeats for EACH required scalar, including gradients, must be <= {tol}. No relative/mean shortcut.')
+        lines.append(
+            f"- **USER OVERRIDE (`--loss-tol {tol}`)**: maximum pairwise absolute delta across repeats "
+            f"for EACH required scalar (including grad norm) <= `{tol}`."
+        )
     else:
-        lines.append('- **Policy**: **STRICT (`precision-alignment` default)**. Deterministic fp32 bit equality. Explicit non-deterministic mode needs >=3 runs EACH. Nonzero-spread band decisions without a declared policy remain inconclusive.')
-    lines.extend(['', '## Gate Status', '', '| Gate | Required | Attempt | Receipt | Effective Status | Fingerprint Match | Summary |',
-                  '| --- | --- | --- | --- | --- | --- | --- |'])
+        lines.append(
+            "- **STRICT (`precision-alignment` default)**: deterministic fp32 bit equality; "
+            "explicit non-deterministic mode requires >=3 runs per side."
+        )
+
+    lines.extend([
+        "",
+        "## Gate Status",
+        "",
+        "| Gate | Required | Attempt | Receipt | Effective Status | Fingerprint Match | Summary |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ])
     for audit in audits:
-        attempt = f'{audit.attempt:03d}' if audit.attempt is not None else '-'
-        fingerprint = 'yes' if audit.fingerprint_match is True else ('no' if audit.fingerprint_match is False else '-')
-        message = audit.message.replace('|', '\\|').replace('\n', ' ')
-        lines.append(f'| `{audit.check_id}` | `{"yes" if audit.required else "no"}` | `{attempt}` | `{audit.receipt_status}` | **{audit.effective_status}** | `{fingerprint}` | {message} |')
-    lines.extend(['', '## Dual-environment snapshot', '', f'- BASE Python: `{task.base_env}`.', f'- Target Python: `{task.target_env}`.',
-                  '- Live report eligibility checks current environment identity as well as saved environment files.',
-                  '', '## Per-step fp32 loss and grad norm comparison', '',
-                  '| Step | Channel | Base mean | Target mean | BASE range | Target range | Abs delta | Criterion | Result |',
-                  '| --- | --- | --- | --- | --- | --- | --- | --- | --- |'])
-    for row in metrics.get('per_step', []):
-        result = 'inconclusive' if row['pass'] is None else ('pass' if row['pass'] else 'FAIL')
-        lines.append(f"| {row['step']} | `{row['channel']}` | `{row['base']:.9g}` | `{row['target']:.9g}` | `{row.get('base_range')}` | `{row.get('target_range')}` | `{row['abs_diff']:.3e}` | `{row['criterion']}` | `{result}` |")
-    lines.extend(['', '## Declared eval goal', ''])
-    evaluation = plan.get_check('eval')
-    if evaluation:
-        lines.append(f'- Benchmark: `{evaluation.eval_benchmark}`. Required evidence layer: `{evaluation.eval_layer}`. A mock/link smoke never establishes checkpoint or task-success acceptance.')
-    lines.extend(['', '## Protected BASE paths', ''])
-    lines.extend(f'- `{path}`' for path in task.base_paths)
-    path = run_root / 'report.md'
-    path.write_text('\n'.join(lines) + '\n')
-    return AuditSummary(ready, current_fp, base_clean, dirty, static.passed, static.violations, audits, path)
+        attempt = f"{audit.attempt:03d}" if audit.attempt is not None else "-"
+        fp_str = "yes" if audit.fingerprint_match is True else ("no" if audit.fingerprint_match is False else "-")
+        message = audit.message.replace("|", "\\|").replace("\n", " ")
+        lines.append(
+            f"| `{audit.check_id}` | `{'yes' if audit.required else 'no'}` | `{attempt}` | `{audit.receipt_status}` "
+            f"| **{audit.effective_status}** | `{fp_str}` | {message} |"
+        )
+
+    lines.extend([
+        "",
+        "## Dual-Environment Snapshot",
+        "",
+        f"- BASE Python: `{task.base_env}`",
+        f"- Target Python: `{task.target_env}`",
+    ])
+    target_env_file = run_root / "env" / "target-env.json"
+    if target_env_file.is_file():
+        try:
+            diffs = read_json(target_env_file).get("env_diff", {}).get("package_diffs", {})
+            if diffs:
+                lines.append("- Package version diffs (BASE vs Target):")
+                for pkg, pair in sorted(diffs.items()):
+                    lines.append(f"  - `{pkg}`: base=`{pair.get('base')}` vs target=`{pair.get('target')}`")
+        except (OSError, ValueError):
+            pass
+
+    per_step = metrics.get("per_step", [])
+    if per_step:
+        lines.extend([
+            "",
+            "## Per-Step fp32 Loss & Grad Norm Comparison",
+            "",
+            "| Step | Channel | Base mean | Target mean | Abs delta | Criterion | Result |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for row in per_step:
+            res = "inconclusive" if row["pass"] is None else ("pass" if row["pass"] else "FAIL")
+            lines.append(
+                f"| {row['step']} | `{row['channel']}` | `{row['base']:.9g}` | `{row['target']:.9g}` "
+                f"| `{row['abs_diff']:.3e}` | `{row['criterion']}` | `{res}` |"
+            )
+
+    evaluation = plan.get_check("eval")
+    if evaluation and evaluation.enabled:
+        lines.extend([
+            "",
+            "## Declared Eval Scope",
+            "",
+            f"- Benchmark: `{evaluation.eval_benchmark or 'unspecified'}` | Target layer: `{evaluation.eval_layer}`",
+        ])
+
+    lines.extend(["", "## Protected Read-Only BASE Paths", ""])
+    lines.extend(f"- `{p}`" for p in task.base_paths)
+
+    report_path = run_root / "report.md"
+    ensure_contained_path(report_path, run_root, forbidden=task.base_paths)
+    write_text_atomic(report_path, "\n".join(lines) + "\n")
+    return AuditSummary(ready, current_fp, base_clean, dirty, static.passed, static.violations, audits, report_path)

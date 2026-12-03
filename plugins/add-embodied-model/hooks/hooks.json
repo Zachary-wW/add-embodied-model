@@ -6,7 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh\" claude"
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.py\" claude",
+            "statusMessage": "Loading add-embodied-model task context"
           }
         ]
       }

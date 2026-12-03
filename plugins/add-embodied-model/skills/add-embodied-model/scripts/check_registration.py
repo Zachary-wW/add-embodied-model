@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import os
 import re
 import subprocess
@@ -7,7 +8,51 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from schema import TaskConfig
+from runtime import TaskConfig
+
+
+def _has_register_model_decorator(text: str, slug: str) -> bool:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            if not isinstance(dec, ast.Call):
+                continue
+            func = dec.func
+            name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else "")
+            if name != "register_model":
+                continue
+            args = list(dec.args) + [kw.value for kw in dec.keywords if kw.arg in ("name", "model_type")]
+            if any(isinstance(a, ast.Constant) and a.value == slug for a in args):
+                return True
+    return False
+
+
+def _dict_assign_contains_key(text: str, target_names: set[str], key: str) -> bool:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        value = None
+        if isinstance(node, ast.Assign):
+            names = {t.id for t in node.targets if isinstance(t, ast.Name)}
+            if names & target_names:
+                value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in target_names:
+            value = node.value
+        elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in target_names:
+            sl = node.slice
+            if isinstance(sl, ast.Constant) and sl.value == key:
+                return True
+        if isinstance(value, ast.Dict):
+            if any(isinstance(k, ast.Constant) and k.value == key for k in value.keys):
+                return True
+    return False
 
 ALLOWED_DATASET_SUBDIRS = frozenset({"transforms", "__pycache__"})
 
@@ -138,20 +183,20 @@ def run_static_registration_check(task: TaskConfig) -> RegistrationReport:
                 )
             else:
                 text = modeling_file.read_text(encoding="utf-8", errors="ignore")
-                if "@register_model" not in text:
+                if not _has_register_model_decorator(text, slug):
                     violations.append(
-                        f"{modeling_file.relative_to(transplant)} does not call @register_model"
+                        f"{modeling_file.relative_to(transplant)} does not call @register_model('{slug}')"
                     )
             if not any(c.is_file() for c in cfg_candidates):
                 violations.append(
                     f"missing model config module: {(model_dir / f'model_configuration_{slug}.py').relative_to(transplant)}"
                 )
 
-        if task.scope in ('all', 'train'):
+        if task.scope in ("all", "train"):
             config_map = landing / "train" / "config_map.py"
             if config_map.is_file():
                 cm_text = config_map.read_text(encoding="utf-8", errors="ignore")
-                if slug not in cm_text:
+                if not _dict_assign_contains_key(cm_text, {"MODEL_SCHEMA"}, slug):
                     violations.append(
                         f"{config_map.relative_to(transplant)} does not register '{slug}' in MODEL_SCHEMA"
                     )
@@ -198,7 +243,7 @@ def run_static_registration_check(task: TaskConfig) -> RegistrationReport:
                 ds_builder = datasets_root / "dataset_builder.py"
                 if ds_builder.is_file():
                     builder_text = ds_builder.read_text(encoding="utf-8", errors="ignore")
-                    if slug not in builder_text:
+                    if not _dict_assign_contains_key(builder_text, {"_DATASET_STRATEGY_LOADERS"}, slug):
                         violations.append(
                             f"custom dataset files {custom_py_files} present in data/datasets/{slug}/ "
                             f"but '{slug}' is not registered in {ds_builder.relative_to(transplant)}"

@@ -1,57 +1,50 @@
 # Validation & Precision-Alignment Loop Reference
 
-This reference governs **Stage 3 (Validate & Align)** and **Stage 4 (Report)** in `add-embodied-model`. The maintained embodied skills define acceptance; this CLI does not add model-specific gates or numerical constants.
+This reference governs **Stage 3 (Validate & Align)** and **Stage 4 (Report)** in `add-embodied-model`. The three bundled embodied skills define acceptance; this CLI does not invent extra mandatory gates or model-specific numerical constants.
 
 ## 1. Layered Outer Gates (`run.py check`)
 
-Run outer gates before injecting probes into `transplant_path`. Every cross-env measurement uses separate BASE/target subprocesses and offline artifacts.
+Run outer gates before injecting probes into `transplant_path`. Every cross-env measurement runs `base_env` and `target_env` in separate subprocesses and compares offline artifacts.
 
 | Gate ID | Required When | Execution | Pass Criterion |
 | --- | --- | --- | --- |
-| `registration` | All scopes | Static scan plus scope-specific target build adapter | Static contracts plus actual build evidence. No target command or exit `0` without `build-proof.json` is **static-only/inconclusive**. Data requires a dataloader; train requires model/dataloader/trainer; eval requires model/factory/payload builder; all combines them. |
-| `inputs` | Optional Rule 1 diagnostic | Separate environments dump `checksums.json` | Exact nonempty checksum maps with matching keys and values; only a **current eligible** inputs receipt permits Rule 2 routing. |
-| `train_loss` | `{all, train}` | Real launch scripts, 5–10 declared steps, fp32 total/subloss/grad artifacts | Deterministic fp32 **bit equality**. Explicit non-deterministic mode requires ≥3 runs **each** and records per-quantity ranges; unresolved nonzero-spread decisions stay inconclusive. Explicit `--loss-tol` is a labeled maximum pairwise absolute delta for each required scalar, including gradients. |
-| `eval` | `{all, eval}` | Selected benchmark run script plus native records and proof/config envelope | Current identities, new rollout/policy work, official/effective/checkpoint parity, and evidence at least as strong as the frozen layer. Arbitrary text/JSON, cached results, or a weaker smoke never pass. |
+| `registration` | All scopes | AST static contract scan + optional `--target-cmd` runtime build smoke | Static contracts pass (`@register_model("<slug>")`, `MODEL_SCHEMA`, `dataset_builder.py`, `xvla` flat layout, zero BASE leaks, probes OFF, zero `_internal` eval files); if `--target-cmd` is provided, it exits `0` with non-empty declared artifacts. |
+| `inputs` | Optional Rule 1 diagnostic | Separate environments dump `checksums.json` | Non-empty checksum dicts with identical key sets and values; only a fresh `inputs pass` (same `transplant_fingerprint`) routes first-step loss divergence to Rule 2. |
+| `train_loss` | `{all, train}` | Real launch scripts, 5–10 steps, fp32 total/subloss/grad artifacts (`tfevents` legacy `scalars` or `tensors`, or `metrics.json`) | Deterministic fp32 **bit equality** (`struct.pack('!f', v)`). Explicit `--numerical-mode non_deterministic` requires `>=3` runs **each**. Explicit `--loss-tol` is a labeled max pairwise absolute delta across repeats for each required scalar (including grad norm). |
+| `eval` | `{all, eval}` | Target eval runner command under `vla-model-eval-adapter` | Exit `0` with at least one non-empty artifact under `artifacts/target/` (plus any declared `--expect-target` artifacts); `checkpoint_smoke` and `task_success` require a declared `--ckpt`. |
 
-Freeze `--numerical-mode`, `--step-origin`, `--num-steps`, `--total-loss-channel`, repeated `--loss-channel` and `--grad-channel`, `--eval-benchmark`, and `--eval-layer` during prepare. Default numerical mode is deterministic, origin `1`, window `5`, total `loss`, and grad `grad_norm`; subloss tags must be declared. The comparison checks **every** run against the complete BASE step union plus the frozen window/channels, not repeat intersections. Extra undeclared diagnostics may be ignored. A one-step loss-only artifact cannot establish the skill's training acceptance.
-
-Anti-false-positive invariants:
-- Missing declared artifacts fail even when a subprocess returns `0`; absolute, traversal, and symlink-escape artifact paths are rejected.
-- Any BASE content mutation since prepare fails. Initially dirty Git state is recorded separately and is not silently reset or cleaned.
-- Each subprocess owns a recorded PID/PGID (`start_new_session=True`); cleanup touches only this task's process group. No broad kills or GPU-process interference.
-- Task/plan/current environment/effective argv/start+end target and BASE state/actual artifact hashes are bound for **all** gates. Start/end drift cannot attest the final code.
-
-See [Evidence and Adapter Contract](evidence-contract.md) for exact envelope schemas and local-trust limits.
+Key invariants:
+- `run_root` must stay outside all `base_paths` and `transplant_path`; symlinked output paths escaping `run_root` or pointing into BASE are rejected.
+- Subprocesses prepend the role's Python `bin/` directory to `PATH` (so both `{python}` and bare `python`/`python3`/`torchrun` resolve to the prepared environment), strip `PYTHONPATH`/`PYTHONHOME`, set `PYTHONDONTWRITEBYTECODE=1` on BASE, and run in their own session (`start_new_session=True`) with PID/PGID cleanup recorded in `pids.json`.
+- Target code is fingerprinted **before** and **after** each check; mutating `transplant_path` during a check fails the check.
+- Missing/empty declared artifacts fail even when a subprocess exits `0`; absolute, `..`, and symlink-escape artifact roots or files are rejected.
+- Any BASE content mutation since `prepare` (including Git-ignored files) forces `fail` (initial Git dirty state is tracked separately from post-prepare mutation).
+- Every `train_loss` run is checked against the full BASE step union plus the frozen 5–10 step window and required channels (no intersection masking).
 
 ## 2. Failure Symptom Routing (Inner Drill-Down)
 
-Read the **newest** `checks/train_loss/<attempt>/receipt.json -> symptom`. "First step" means the declared `step_origin`, not an inferred zero/one-based convention.
+Read the **newest** `checks/train_loss/<NNN>/receipt.json -> symptom`. "First step" means the declared `step_origin` (default `1`).
 
-1. **`suggested_rule == "rules/01"`** (first-step loss divergence without currently eligible inputs): open `../../precision-alignment/rules/01-input-alignment.md`. Lock dataloader checksums (`world_size=1, num_workers=0, SequentialSampler, PARITY_DATA_SEED`) and `PARITY_FM_SEED` noise/timestep draw order.
-2. **`suggested_rule == "rules/02"`** (current inputs passed, first-step loss diverges): open `../../precision-alignment/rules/02-forward-loss-alignment.md`. Run `WPROBE=1` + `diff_weight_probe.py` (`name-set -> shape -> dtype -> sha1`), then `VPROBE2=1` activation bisect.
-3. **`suggested_rule == "rules/03"`** (first-step grad-only or later-step divergence): open `../../precision-alignment/rules/03-backward-optimizer-alignment.md`. Verify `GRAD_PROBE=1` coverage `n=`, effective engine config, clipping/updates, and the `LambdaLR` step-0 LR behavior.
-4. **`status == "inconclusive"`**: explicit non-deterministic mode with fewer than three repeats requires ≥3 on **both** sides, even if means match. Nonzero-spread ranges are evidence for the skill's band analysis, not an automatic overlap/factor/epsilon pass. Preserve unresolved decisions; do not relax criteria.
+1. **`suggested_rule == "rules/01"`** (first-step loss divergence without a fresh `inputs pass`): open `../../precision-alignment/rules/01-input-alignment.md`. Lock dataloader checksums (`world_size=1, num_workers=0, SequentialSampler, PARITY_DATA_SEED`) and `PARITY_FM_SEED` noise/timestep draw order.
+2. **`suggested_rule == "rules/02"`** (fresh `inputs pass`, first-step loss diverges): open `../../precision-alignment/rules/02-forward-loss-alignment.md`. Run `WPROBE=1` + `diff_weight_probe.py` (`name-set -> shape -> dtype -> sha1`), then `VPROBE2=1` activation bisect.
+3. **`suggested_rule == "rules/03"`** (first-step grad-only divergence or divergence at `step > step_origin`): open `../../precision-alignment/rules/03-backward-optimizer-alignment.md`. Check `GRAD_PROBE=1` coverage (`n=`), effective engine config (`dump_effective_ds_config.py`), clipping/updates, and `LambdaLR` step-0 LR behavior.
+4. **`status == "inconclusive"`**: explicit non-deterministic mode with `<3` repeats per side, or unresolved nonzero-spread band analysis. Preserve `inconclusive`; never silently relax criteria.
 
 ## 3. Single-Variable Iteration & Bounded Stop Rule
 
-After a baseline train-loss measurement, reserve each repair **before editing**:
+For each repair round:
+1. State a single-variable root-cause hypothesis.
+2. Edit only `transplant_path` (keep all parity probes default-OFF; never touch `base_paths`).
+3. Re-run `run.py check train_loss --run-root <run_root> --hypothesis "<one-variable hypothesis>" --base-cmd "..." --target-cmd "..."`.
 
-```bash
-python3 <skill-dir>/scripts/run.py check train_loss --run-root <run_root> \
-  --reserve-repair --hypothesis "<one-variable hypothesis>"
-# Edit only the reserved variable in target, with probes default-OFF.
-python3 <skill-dir>/scripts/run.py check train_loss --run-root <run_root> \
-  --repair-round <number> --base-cmd "..." --target-cmd "..."
-```
+Stop (enforced by the Skill workflow; `run.py` and `session-start.py` track attempts against `max_rounds`) and emit a diagnostic handoff report if:
+- **10 rounds** (`max_rounds`) are exhausted,
+- **2 consecutive rounds** on the same hypothesis show no measurable improvement, or
+- a missing LoongForge framework capability is discovered.
 
-`rounds.json` persists the task identity, original budget, hypothesis, pre-patch fingerprint, attempt links, and reserved/checking/checked state. Round `11` is rejected before a patch when `max_rounds=10`. Re-prepare retains the ledger and original BASE baseline while invalidating earlier receipts through a new preparation identity. Interrupted checks resume the same reservation. Unchanged diagnostic/repeat measurements consume no repair; unreserved post-baseline code changes cannot masquerade as diagnostics. The CLI enforces its reservations/checks, **not arbitrary same-user edits**.
+## 4. Final Audit (`run.py report`)
 
-Stop and hand back a diagnostic report on budget exhaustion, two consecutive same-hypothesis rounds without measurable improvement, or a missing LoongForge capability. Budget reservations are enforced by the CLI; the improvement/capability decisions remain operator-owned rather than an invented automatic metric policy.
-
-## 4. Final Live Audit (`run.py report`)
-
-- Select the greatest numbered attempt once. Newest missing evidence is pending; corrupt evidence is corrupt. Never search backward for an older pass.
-- Old unbound receipts are stale. Live eligibility verifies task, plan, saved/current environment identity, effective invocation, code/BASE start and end state, and actual artifact bytes. The same validator governs Rule 2 inputs routing.
-- Recheck unchanged-since-prepare BASE, live static contracts, and outstanding reservations. Pending repairs prevent readiness.
-- Recovery hooks display qualified `recorded_pass` statuses only; they do not perform heavy live verification or claim readiness.
-- A local gate report does not establish independent review, native-client integration, a real-model GPU run, or full benchmark acceptance. Preserve `not_run`, inconclusive, and blocked evidence honestly.
+- Selects the highest numbered attempt per gate once: missing receipt -> `pending`, malformed receipt -> `corrupt` (never falls back to an older `pass`).
+- Marks receipts `stale` whenever `transplant_path` content or `check-plan.json` acceptance criteria (`plan_digest`) changed after the check ran.
+- Rechecks BASE content cleanliness since `prepare` (including Git-ignored files) and re-runs AST static registration contracts live.
+- Atomically writes `<run_root>/report.md` (`trust_mode: local`, rejecting symlink targets) and exits `0` only when BASE is clean, static contracts pass, and all required gates are `pass`.

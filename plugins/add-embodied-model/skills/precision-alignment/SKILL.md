@@ -146,15 +146,11 @@ Apply in order — each depends on the previous being clean.
    - Step-1 diverges before inputs are verified → **Rule 1** (`rules/01-input-alignment.md`): lock dataloader checksums (`artifacts/base/` vs `artifacts/target/`) and `PARITY_FM_SEED`.
    - Inputs verified bit-exact, step-1 loss diverges → **Rule 2** (`rules/02-forward-loss-alignment.md`): `WPROBE=1` + `diff_weight_probe.py`, then `VPROBE2=1` op bisect.
    - Step-1 loss matches, grad norm or step-2+ diverges → **Rule 3** (`rules/03-backward-optimizer-alignment.md`): `GRAD_PROBE=1` (`n=` coverage), `dump_effective_ds_config.py`, and `LambdaLR` step-0 LR check.
-3. Before applying a single-variable fix in `TRANSPLANT`, use
-   `run.py check train_loss --reserve-repair --hypothesis "..."` after the
-   baseline measurement. Keep every parity probe default-OFF, then recheck
-   with `--repair-round <number>` and the real launch commands. Reservations,
-   hypotheses, and interruption state persist through re-prepare. Unchanged
-   diagnostic/repeat measurements consume no repair; the CLI rejects
-   unreserved post-baseline changes passed off as diagnostics and refuses a
-   reservation beyond `max_rounds` (default 10). This controls CLI reservations
-   and checks, not arbitrary same-user edits. Record every resolved divergence.
+3. Apply one single-variable fix per round inside `TRANSPLANT` (keep every
+   parity probe default-OFF), then re-run `run.py check train_loss --hypothesis "..."`
+   with the real launch commands. Stop if 10 rounds (`max_rounds`) are
+   exhausted, 2 consecutive rounds on the same hypothesis show no improvement,
+   or a framework capability gap is hit. Record every resolved divergence.
 
 ## Tools
 

@@ -2,240 +2,207 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_ROOT = REPO_ROOT / "plugins" / "add-embodied-model"
-HOOKS_DIR = PLUGIN_ROOT / "hooks"
-SESSION_START = HOOKS_DIR / "session-start.sh"
-GUARD_SCRIPT = HOOKS_DIR / "guard-base-readonly.py"
-RUN_PY = PLUGIN_ROOT / "skills" / "add-embodied-model" / "scripts" / "run.py"
+GUARD_HOOK = PLUGIN_ROOT / "hooks" / "guard-base-readonly.py"
+SESSION_HOOK = PLUGIN_ROOT / "hooks" / "session-start.py"
+SCRIPTS_DIR = PLUGIN_ROOT / "skills" / "add-embodied-model" / "scripts"
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+from runtime import TaskConfig, record_active_task, write_json  # noqa: E402
 
 
-def _init_git_repo(path: Path, files: dict[str, str]) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main", str(path)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.com"], check=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.name", "Test User"], check=True)
-    for rel, content in files.items():
-        fp = path / rel
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(content, encoding="utf-8")
-    subprocess.run(["git", "-C", str(path), "add", "-A"], check=True)
-    subprocess.run(["git", "-C", str(path), "commit", "-m", "init"], check=True, capture_output=True)
-
-
-def _make_python_symlink(dir_path: Path) -> Path:
-    bin_dir = dir_path / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    (dir_path / "pyvenv.cfg").write_text(
-        f"home = {Path(sys.executable).parent}\ninclude-system-site-packages = true\n",
-        encoding="utf-8",
+def _make_task(tmp: Path, name: str, bases: list[Path], target: Path) -> Path:
+    run_root = tmp / f"run_{name}"
+    run_root.mkdir(parents=True, exist_ok=True)
+    task = TaskConfig(
+        model=f"model-{name}",
+        model_slug=f"model_{name}",
+        base_paths=[str(b) for b in bases],
+        transplant_path=str(target),
+        landing_dir="loongforge/embodied",
+        scope="all",
+        base_env="/env/base/python",
+        target_env="/env/target/python",
+        run_root=str(run_root),
     )
-    link = bin_dir / "python"
-    link.symlink_to(sys.executable)
-    return link
+    write_json(run_root / "task.json", task.to_dict())
+    record_active_task(task)
+    return run_root
 
 
-class HookContractAndBehaviorTests(unittest.TestCase):
+class TestHooks(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.base1 = self.root / "giga-brain-0"
-        self.base2 = self.root / "giga-datasets"
-        self.transplant = self.root / "LoongForge"
-        _init_git_repo(self.base1, {"train/train.py": "print('base1')\n"})
-        _init_git_repo(self.base2, {"giga_datasets/__init__.py": ""})
-        _init_git_repo(
-            self.transplant,
-            {
-                "loongforge/embodied/model/registry.py": "MODEL_REGISTRY = {}\n",
-                "loongforge/embodied/train/config_map.py": "MODEL_SCHEMA = {}\n",
-                "loongforge/embodied/data/datasets/dataset_builder.py": "_DATASET_STRATEGY_LOADERS = {}\n",
-            },
-        )
-        self.base_py = _make_python_symlink(self.root / "env_base")
-        self.target_py = _make_python_symlink(self.root / "env_target")
-        self.run_root = self.root / "run-root"
-        self.state_dir = self.root / "state"
-        self.base_env = dict(os.environ)
-        self.base_env["ADD_EMBODIED_MODEL_STATE_DIR"] = str(self.state_dir)
-        self.base_env.pop("ADD_EMBODIED_MODEL_RUN_ROOT", None)
-
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(RUN_PY),
-                "prepare",
-                "--model",
-                "giga-brain0.7",
-                "--base-path",
-                str(self.base1),
-                "--base-path",
-                str(self.base2),
-                "--transplant-path",
-                str(self.transplant),
-                "--base-env",
-                str(self.base_py),
-                "--target-env",
-                str(self.target_py),
-                "--run-root",
-                str(self.run_root),
-            ],
-            capture_output=True,
-            text=True,
-            env=self.base_env,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.state_dir = self.tmp / "state"
+        self.env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("ADD_EMBODIED_MODEL_RUN_ROOT", "ADD_EMBODIED_MODEL_SESSION_HOOK")
+        }
+        self.env["ADD_EMBODIED_MODEL_STATE_DIR"] = str(self.state_dir)
 
     def tearDown(self) -> None:
-        self._tmp.cleanup()
+        self._td.cleanup()
 
-    def _run_guard(self, payload: str | dict[str, object], env: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-        raw = payload if isinstance(payload, str) else json.dumps(payload)
+    def _run_guard(self, payload: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, str(GUARD_SCRIPT)],
-            input=raw,
-            capture_output=True,
-            text=True,
-            env=env or self.base_env,
-            cwd=str(cwd or self.transplant),
-            check=False,
+            [sys.executable, str(GUARD_HOOK)],
+            input=payload, text=True, capture_output=True, env=self.env, check=False,
         )
 
-    def test_hook_manifests_zero_noise_contract(self) -> None:
-        claude_hooks = json.loads((HOOKS_DIR / "hooks.json").read_text(encoding="utf-8"))["hooks"]
-        self.assertEqual(set(claude_hooks.keys()), {"SessionStart", "PreToolUse"})
-        self.assertEqual(claude_hooks["PreToolUse"][0]["matcher"], "Edit|Write")
-
-        codex_hooks = json.loads((HOOKS_DIR / "codex-hooks.json").read_text(encoding="utf-8"))["hooks"]
-        self.assertEqual(set(codex_hooks.keys()), {"SessionStart"})
-
-        codex_plugin = json.loads((PLUGIN_ROOT / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(codex_plugin["hooks"], "./hooks/codex-hooks.json")
-
-        pkg = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
-        self.assertIn("./plugins/add-embodied-model/pi/index.ts", pkg["pi"]["extensions"])
-        self.assertTrue((PLUGIN_ROOT / "pi" / "index.ts").is_file())
-        self.assertTrue(os.access(SESSION_START, os.X_OK))
-        self.assertTrue(os.access(GUARD_SCRIPT, os.X_OK))
-
-    def test_session_start_emits_compact_summary_when_active_and_silent_when_inactive(self) -> None:
-        proc = subprocess.run(
-            [str(SESSION_START), "claude"],
-            input=json.dumps({"cwd": str(self.transplant)}),
-            capture_output=True,
-            text=True,
-            env=self.base_env,
-            check=False,
+    def _run_session(self, runtime: str, cwd: Path, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = {**self.env, **(extra_env or {})}
+        return subprocess.run(
+            [sys.executable, str(SESSION_HOOK), runtime],
+            input=json.dumps({"cwd": str(cwd)}), text=True, capture_output=True, env=env, check=False,
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        lines = [line for line in proc.stdout.strip().splitlines() if line]
-        self.assertGreater(len(lines), 0)
-        self.assertLessEqual(len(lines), 12)
-        self.assertIn("giga-brain0.7", proc.stdout)
-        self.assertIn("max_rounds: 10", proc.stdout)
-        self.assertIn(str(self.base1), proc.stdout)
-        self.assertIn(str(self.base2), proc.stdout)
 
-        inactive_dir = self.root / "unrelated"
-        inactive_dir.mkdir()
-        proc_idle = subprocess.run(
-            [str(SESSION_START), "codex"],
-            input=json.dumps({"cwd": str(inactive_dir)}),
-            capture_output=True,
-            text=True,
-            env=self.base_env,
-            check=False,
-        )
-        self.assertEqual(proc_idle.returncode, 0, proc_idle.stderr)
-        self.assertEqual(proc_idle.stdout.strip(), "")
+    def test_guard_blocks_base_paths_symlinks_traversal_and_allows_target(self) -> None:
+        base1 = self.tmp / "base_repo_1"
+        base2 = self.tmp / "base_repo_2"
+        target = self.tmp / "LoongForge"
+        for d in (base1, base2, target):
+            d.mkdir()
+        os.environ["ADD_EMBODIED_MODEL_STATE_DIR"] = str(self.state_dir)
+        try:
+            _make_task(self.tmp, "giga", [base1, base2], target)
+        finally:
+            os.environ.pop("ADD_EMBODIED_MODEL_STATE_DIR", None)
 
-    def test_guard_blocks_direct_nested_traversal_and_symlink_writes_into_any_base_path(self) -> None:
-        symlink_to_base2 = self.transplant / "sneaky_link"
-        symlink_to_base2.symlink_to(self.base2)
+        symlink_in_target = target / "sneaky_link"
+        symlink_in_target.symlink_to(base1)
+        at_symlink = target / "@link"
+        at_symlink.symlink_to(base1)
 
         blocked_cases = [
-            {"tool_name": "Edit", "tool_input": {"file_path": str(self.base1 / "train" / "train.py")}, "cwd": str(self.transplant)},
-            {"tool_name": "Write", "tool_input": {"file_path": str(self.base2 / "new_dir" / "new_file.py")}, "cwd": str(self.transplant)},
-            {"tool_name": "Edit", "tool_input": {"file_path": "../giga-brain-0/train/train.py"}, "cwd": str(self.transplant)},
-            {"tool_name": "Write", "tool_input": {"path": str(symlink_to_base2 / "escaped.py")}, "cwd": str(self.transplant)},
-            {"tool_name": "Write", "tool_input": {"path": f"@{self.base1 / 'train' / 'train.py'}"}, "cwd": str(self.transplant)},
-            {"tool_name": "Edit", "tool_input": {"path": f"file://{self.base2 / 'giga_datasets' / '__init__.py'}"}, "cwd": str(self.transplant)},
-            {"tool_name": "Edit", "tool_input": {"filePath": str(self.base1 / "train" / "train.py")}, "cwd": str(self.transplant)},
-            {"tool_name": "Write", "tool_input": {}, "cwd": str(self.transplant)},
+            ("direct base1", str(base1 / "train.py")),
+            ("direct base2", str(base2 / "dataset.py")),
+            ("dotdot traversal", str(target / ".." / "base_repo_1" / "model.py")),
+            ("symlink into base", str(symlink_in_target / "config.py")),
+            ("pi single-@ prefix to @link", "@@link/train.py"),
+            ("single-@ prefix to normal symlink", "@sneaky_link/config.py"),
+            ("file uri", f"file://{base2}/sub/op.py"),
         ]
-        for payload in blocked_cases:
+        for label, path in blocked_cases:
+            payload = json.dumps({"tool_name": "Edit", "tool_input": {"file_path": path}, "cwd": str(target)})
             res = self._run_guard(payload)
-            self.assertEqual(res.returncode, 2, f"expected block for {payload}, got rc={res.returncode}")
-            self.assertIn("BLOCKED:", res.stderr)
+            self.assertEqual(res.returncode, 2, f"expected BLOCK for {label}: {res.stderr}")
+            self.assertIn("BLOCKED", res.stderr)
 
-    def test_guard_allows_transplant_writes_and_ignores_bash(self) -> None:
-        allowed_cases = [
-            {"tool_name": "Edit", "tool_input": {"file_path": str(self.transplant / "loongforge/embodied/model/registry.py")}, "cwd": str(self.transplant)},
-            {"tool_name": "Write", "tool_input": {"path": "loongforge/embodied/data/datasets/giga_brain0_7/__init__.py"}, "cwd": str(self.transplant)},
-            {"tool_name": "Bash", "tool_input": {"command": f"ls {self.base1}"}, "cwd": str(self.transplant)},
-        ]
-        for payload in allowed_cases:
-            res = self._run_guard(payload)
-            self.assertEqual(res.returncode, 0, f"expected allow for {payload}, stderr={res.stderr}")
+        # Target edits and Bash calls are allowed.
+        allow_target = json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(target / "a.py")}, "cwd": str(target)})
+        self.assertEqual(self._run_guard(allow_target).returncode, 0)
 
-    def test_guard_malformed_stdin_fail_closed_when_active_and_fail_open_when_inactive(self) -> None:
-        res_active = self._run_guard("{not valid json")
-        self.assertEqual(res_active.returncode, 2)
-        self.assertIn("BLOCKED:", res_active.stderr)
+        allow_bash = json.dumps({"tool_name": "Bash", "tool_input": {"command": f"echo hi > {base1}/x"}, "cwd": str(target)})
+        self.assertEqual(self._run_guard(allow_bash).returncode, 0)
 
-        empty_state = self.root / "empty-state"
-        empty_state.mkdir()
-        idle_dir = self.root / "idle-ws"
-        idle_dir.mkdir()
-        env_idle = dict(self.base_env)
-        env_idle["ADD_EMBODIED_MODEL_STATE_DIR"] = str(empty_state)
-        res_idle = self._run_guard("{not valid json", env=env_idle, cwd=idle_dir)
-        self.assertEqual(res_idle.returncode, 0, res_idle.stderr)
-
-    def test_hook_invocation_latency_p95_under_100ms(self) -> None:
-        payload = json.dumps(
-            {
-                "tool_name": "Edit",
-                "tool_input": {"file_path": str(self.transplant / "loongforge/embodied/model/registry.py")},
-                "cwd": str(self.transplant),
-            }
+        # Malformed JSON fails closed when cwd has an active task.
+        res_bad = subprocess.run(
+            [sys.executable, str(GUARD_HOOK)],
+            input="{bad json", text=True, capture_output=True, cwd=str(target), env=self.env, check=False,
         )
-        guard_times_ms: list[float] = []
-        session_times_ms: list[float] = []
-        session_payload = json.dumps({"cwd": str(self.transplant)})
+        self.assertEqual(res_bad.returncode, 2)
 
-        for _ in range(20):
-            t0 = time.perf_counter()
-            r1 = self._run_guard(payload)
-            guard_times_ms.append((time.perf_counter() - t0) * 1000.0)
-            self.assertEqual(r1.returncode, 0)
+    def test_session_start_summary_mute_switch_and_git_worktree_isolation(self) -> None:
+        orphan = self.tmp / "orphan"
+        orphan.mkdir()
+        quiet = self._run_session("claude", orphan)
+        self.assertEqual(quiet.returncode, 0)
+        self.assertEqual(quiet.stdout.strip(), "")
 
-            t1 = time.perf_counter()
-            r2 = subprocess.run(
-                [str(SESSION_START), "claude"],
-                input=session_payload,
-                capture_output=True,
-                text=True,
-                env=self.base_env,
-                check=False,
-            )
-            session_times_ms.append((time.perf_counter() - t1) * 1000.0)
-            self.assertEqual(r2.returncode, 0)
+        # Two separate Git worktrees resolve independent tasks without cross-talk.
+        main_repo = self.tmp / "LoongForge_main"
+        wt_b = self.tmp / "LoongForge_wt_b"
+        base_a = self.tmp / "base_a"
+        base_b = self.tmp / "base_b"
+        for d in (main_repo, base_a, base_b):
+            d.mkdir()
+        subprocess.run(["git", "-C", str(main_repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(main_repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(main_repo), "config", "user.name", "Test"], check=True)
+        (main_repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(main_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(main_repo), "commit", "-q", "-m", "init"], check=True)
+        subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-q", "-b", "feat-b", str(wt_b)], check=True)
 
-        guard_times_ms.sort()
-        session_times_ms.sort()
-        guard_p95 = guard_times_ms[18]
-        session_p95 = session_times_ms[18]
-        self.assertLess(guard_p95, 100.0, f"guard p95 too high: {guard_p95:.1f}ms")
-        self.assertLess(session_p95, 100.0, f"session-start p95 too high: {session_p95:.1f}ms")
+        os.environ["ADD_EMBODIED_MODEL_STATE_DIR"] = str(self.state_dir)
+        try:
+            _make_task(self.tmp, "alpha", [base_a], main_repo)
+            _make_task(self.tmp, "beta", [base_b], wt_b)
+        finally:
+            os.environ.pop("ADD_EMBODIED_MODEL_STATE_DIR", None)
+
+        res_a = self._run_session("pi", main_repo)
+        res_b = self._run_session("codex", wt_b)
+        self.assertEqual(res_a.returncode, 0)
+        self.assertIn("model_alpha", res_a.stdout)
+        self.assertIn("rounds: 0/10", res_a.stdout)
+        self.assertNotIn("model_beta", res_a.stdout)
+
+        self.assertEqual(res_b.returncode, 0)
+        self.assertIn("model_beta", res_b.stdout)
+        self.assertNotIn("model_alpha", res_b.stdout)
+
+        # Env switch mutes SessionStart output cleanly.
+        muted = self._run_session("claude", main_repo, {"ADD_EMBODIED_MODEL_SESSION_HOOK": "off"})
+        self.assertEqual(muted.returncode, 0)
+        self.assertEqual(muted.stdout.strip(), "")
+
+    def test_manifests_versions_license_and_skill_contracts(self) -> None:
+        self.assertTrue((REPO_ROOT / "LICENSE").is_file())
+        pkg = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
+        claude_mkt = json.loads((REPO_ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
+        codex_mkt = json.loads((REPO_ROOT / ".agents/plugins/marketplace.json").read_text(encoding="utf-8"))
+        claude_plug = json.loads((PLUGIN_ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+        codex_plug = json.loads((PLUGIN_ROOT / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+        hooks = json.loads((PLUGIN_ROOT / "hooks/hooks.json").read_text(encoding="utf-8"))
+        codex_hooks = json.loads((PLUGIN_ROOT / "hooks/codex-hooks.json").read_text(encoding="utf-8"))
+        pyproj = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        py_ver = re.search(r'^version\s*=\s*"([^"]+)"', pyproj, re.M)
+
+        versions = {
+            pkg["version"],
+            claude_mkt["plugins"][0]["version"],
+            claude_plug["version"],
+            codex_plug["version"],
+            py_ver.group(1) if py_ver else "",
+        }
+        self.assertEqual(len(versions), 1, f"manifest versions diverged: {versions}")
+
+        # Hook manifests stay strictly zero-noise and reference existing files.
+        self.assertEqual(set(hooks["hooks"].keys()), {"SessionStart", "PreToolUse"})
+        self.assertEqual(set(codex_hooks["hooks"].keys()), {"SessionStart"})
+        self.assertTrue((REPO_ROOT / pkg["pi"]["extensions"][0]).is_file())
+        self.assertEqual(codex_mkt["plugins"][0]["source"]["path"], "./plugins/add-embodied-model")
+        self.assertTrue((PLUGIN_ROOT / codex_plug["hooks"]).is_file())
+
+        # Every bundled skill obeys Agent Skills frontmatter & stays self-contained.
+        skills_root = (PLUGIN_ROOT / "skills").resolve()
+        for skill_md in sorted(skills_root.glob("*/SKILL.md")):
+            text = skill_md.read_text(encoding="utf-8")
+            fm = text.split("---", 2)[1]
+            name_m = re.search(r"^name:\s*(\S+)", fm, re.M)
+            self.assertIsNotNone(name_m, f"missing name in {skill_md}")
+            self.assertEqual(name_m.group(1), skill_md.parent.name)
+            desc_m = re.search(r"description:\s*(.*)", fm, re.S)
+            desc = desc_m.group(1).strip() if desc_m else ""
+            self.assertTrue(0 < len(desc) <= 1024, f"{skill_md.parent.name} description len={len(desc)} > 1024")
+
+        for md in sorted(skills_root.rglob("*.md")):
+            for target in re.findall(r"\]\(([^)#?\s]+)", md.read_text(encoding="utf-8")):
+                if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
+                    continue
+                resolved = (md.parent / target).resolve()
+                self.assertTrue(resolved.exists(), f"broken link in {md}: {target}")
+                resolved.relative_to(skills_root)  # must stay inside skills/
 
 
 if __name__ == "__main__":

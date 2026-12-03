@@ -5,12 +5,12 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CONTEXT_SECTION = "add-embodied-model-context";
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const SESSION_START_SCRIPT = join(PLUGIN_ROOT, "hooks", "session-start.sh");
+const SESSION_START_SCRIPT = join(PLUGIN_ROOT, "hooks", "session-start.py");
 const GUARD_SCRIPT = join(PLUGIN_ROOT, "hooks", "guard-base-readonly.py");
 
 export default function addEmbodiedModel(pi: ExtensionAPI): void {
   pi.on("before_agent_start", (event, ctx) => {
-    const res = spawnSync(SESSION_START_SCRIPT, ["pi"], {
+    const res = spawnSync("python3", [SESSION_START_SCRIPT, "pi"], {
       input: JSON.stringify({ cwd: ctx.cwd }),
       encoding: "utf8",
       timeout: 5000,
@@ -18,6 +18,8 @@ export default function addEmbodiedModel(pi: ExtensionAPI): void {
     const summary = (res.stdout ?? "").trim();
     if (res.status === 0 && summary) {
       event.systemPromptOptions.sections[CONTEXT_SECTION] = summary;
+    } else {
+      delete event.systemPromptOptions.sections[CONTEXT_SECTION];
     }
   });
 

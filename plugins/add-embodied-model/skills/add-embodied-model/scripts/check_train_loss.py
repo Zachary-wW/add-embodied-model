@@ -2,12 +2,21 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import struct
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+
+def _contained(path: Path, root: Path) -> bool:
+    try:
+        Path(os.path.realpath(str(path))).relative_to(Path(os.path.realpath(str(root))))
+        return True
+    except ValueError:
+        return False
 
 
 @dataclass
@@ -55,21 +64,43 @@ def _load_metrics_from_json(path: Path) -> dict[int, dict[str, float]]:
 
 
 def _load_metrics_from_tfevents(artifact_dir: Path, python_exe: str | None = None) -> dict[int, dict[str, float]]:
-    event_files = sorted(str(p) for p in artifact_dir.rglob("events.out.tfevents.*") if p.is_file())
+    event_files = sorted(
+        str(p) for p in artifact_dir.rglob("events.out.tfevents.*")
+        if p.is_file() and _contained(p, artifact_dir)
+    )
     if not event_files:
         return {}
     py = python_exe or sys.executable
     probe = """
-import json, sys
+import json, struct, sys
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+def _tensor_scalar(tp):
+    if tp.float_val:
+        return float(tp.float_val[0]) if len(tp.float_val) == 1 else None
+    if tp.double_val:
+        return float(tp.double_val[0]) if len(tp.double_val) == 1 else None
+    raw = tp.tensor_content
+    if raw:
+        if tp.dtype == 1 and len(raw) == 4:
+            return float(struct.unpack("<f", raw)[0])
+        if tp.dtype == 2 and len(raw) == 8:
+            return float(struct.unpack("<d", raw)[0])
+    return None
 
 out = {}
 for ev_path in sys.argv[1:]:
-    ea = EventAccumulator(ev_path, size_guidance={"scalars": 0})
+    ea = EventAccumulator(ev_path, size_guidance={"scalars": 0, "tensors": 0})
     ea.Reload()
-    for tag in ea.Tags().get("scalars", []):
+    tags = ea.Tags()
+    for tag in tags.get("scalars", []):
         for ev in ea.Scalars(tag):
             out.setdefault(str(ev.step), {})[tag] = float(ev.value)
+    for tag in tags.get("tensors", []):
+        for ev in ea.Tensors(tag):
+            val = _tensor_scalar(ev.tensor_proto)
+            if val is not None:
+                out.setdefault(str(ev.step), {})[tag] = val
 print(json.dumps({"steps": out}))
 """.strip()
     proc = subprocess.run(
@@ -88,21 +119,23 @@ print(json.dumps({"steps": out}))
 
 
 def has_metrics_artifact(directory: Path) -> bool:
-    if not directory.is_dir():
+    if not directory.is_dir() or directory.is_symlink():
         return False
     for jf in directory.glob("*.json"):
-        if jf.is_file() and jf.stat().st_size > 0:
+        if jf.is_file() and _contained(jf, directory) and jf.stat().st_size > 0:
             return True
     for ev in directory.rglob("events.out.tfevents.*"):
-        if ev.is_file() and ev.stat().st_size > 0:
+        if ev.is_file() and _contained(ev, directory) and ev.stat().st_size > 0:
             return True
     return False
 
 
 def load_run_series(artifact_dir: Path, python_exe: str | None = None) -> list[dict[int, dict[str, float]]]:
     """Load one or more runs from an artifact directory (preserving empty runs for count verification)."""
+    if not artifact_dir.is_dir() or artifact_dir.is_symlink():
+        return []
     run_dirs = sorted(
-        (p for p in artifact_dir.iterdir() if p.is_dir() and p.name.startswith("run_")),
+        (p for p in artifact_dir.iterdir() if p.is_dir() and not p.is_symlink() and p.name.startswith("run_")),
         key=lambda p: p.name,
     )
     if run_dirs:
@@ -113,15 +146,19 @@ def load_run_series(artifact_dir: Path, python_exe: str | None = None) -> list[d
 
 
 def _load_single_dir(directory: Path, python_exe: str | None = None) -> dict[int, dict[str, float]]:
+    if not directory.is_dir() or directory.is_symlink():
+        return {}
     preferred = directory / "metrics.json"
-    if preferred.is_file():
+    if preferred.is_file() and _contained(preferred, directory):
         return _load_metrics_from_json(preferred)
     json_files = sorted(directory.glob("*.json"))
     for jf in json_files:
+        if not _contained(jf, directory):
+            continue
         parsed = _load_metrics_from_json(jf)
         if parsed:
             return parsed
-    tfevents = list(directory.rglob("events.out.tfevents.*"))
+    tfevents = [p for p in directory.rglob("events.out.tfevents.*") if p.is_file() and _contained(p, directory)]
     if tfevents:
         return _load_metrics_from_tfevents(directory, python_exe=python_exe)
     return {}

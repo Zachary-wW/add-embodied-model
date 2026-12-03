@@ -18,28 +18,32 @@ from typing import Any
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'skills/add-embodied-model/scripts'
 sys.path.insert(0, str(SCRIPTS))
-from task_lookup import find_active_task
+from runtime import find_active_task
 
 EDIT_WRITE_TOOLS = frozenset({"edit", "write", "multiedit", "notebookedit"})
 _UNICODE_WS_RE = re.compile(r"[\u00A0\u2000-\u200A\u202F\u205F\u3000]")
 
 
-def _normalize_raw_path(raw_path: str) -> str:
+def _normalize_raw_paths(raw_path: str) -> list[str]:
     cleaned = _UNICODE_WS_RE.sub(" ", raw_path.strip())
-    while cleaned.startswith("@"):
-        cleaned = cleaned[1:].strip()
     if cleaned.lower().startswith("file://"):
         parsed = urllib.parse.urlparse(cleaned)
         cleaned = urllib.request.url2pathname(parsed.path)
-    return cleaned
+    candidates = [cleaned]
+    # Pi strips at most one leading '@'; check both raw and single-stripped forms.
+    if cleaned.startswith("@"):
+        candidates.append(cleaned[1:].strip())
+    return list(dict.fromkeys(c for c in candidates if c))
 
 
-def _resolve_target_path(raw_path: str, cwd: str) -> Path:
-    normalized = _normalize_raw_path(raw_path)
-    p = Path(normalized).expanduser()
-    if not p.is_absolute():
-        p = Path(cwd) / p
-    return Path(os.path.realpath(str(p)))
+def _resolve_target_paths(raw_path: str, cwd: str) -> list[Path]:
+    resolved: list[Path] = []
+    for normalized in _normalize_raw_paths(raw_path):
+        p = Path(normalized).expanduser()
+        if not p.is_absolute():
+            p = Path(cwd) / p
+        resolved.append(Path(os.path.realpath(str(p))))
+    return resolved
 
 
 def _is_within(candidate: Path, parent: Path) -> bool:
@@ -141,16 +145,16 @@ def main() -> int:
         )
         return 2
     for raw_target in target_paths:
-        resolved = _resolve_target_path(raw_target, cwd)
-        for base_path in protected:
-            if _is_within(resolved, base_path):
-                print(
-                    f"BLOCKED: refusing {tool_name} to read-only BASE path '{resolved}' "
-                    f"(inside protected base_path '{base_path}'). "
-                    f"Edit only inside transplant_path.",
-                    file=sys.stderr,
-                )
-                return 2
+        for resolved in _resolve_target_paths(raw_target, cwd):
+            for base_path in protected:
+                if _is_within(resolved, base_path):
+                    print(
+                        f"BLOCKED: refusing {tool_name} to read-only BASE path '{resolved}' "
+                        f"(inside protected base_path '{base_path}'). "
+                        f"Edit only inside transplant_path.",
+                        file=sys.stderr,
+                    )
+                    return 2
 
     return 0
 
