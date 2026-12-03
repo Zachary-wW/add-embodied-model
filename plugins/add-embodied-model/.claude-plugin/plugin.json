@@ -1,0 +1,23 @@
+{
+  "name": "add-embodied-model",
+  "displayName": "Add Embodied Model (LoongForge)",
+  "version": "0.1.0",
+  "description": "Adapt upstream embodied VLA models into LoongForge with read-only base repo guards, dual-env isolation, and precision-alignment checks.",
+  "author": {
+    "name": "Zachary-wW",
+    "url": "https://github.com/Zachary-wW/add-embodied-model"
+  },
+  "homepage": "https://github.com/Zachary-wW/add-embodied-model",
+  "repository": "https://github.com/Zachary-wW/add-embodied-model",
+  "license": "Apache-2.0",
+  "keywords": [
+    "loongforge",
+    "embodied",
+    "vla",
+    "model-adaptation",
+    "precision-alignment",
+    "claude-code",
+    "codex",
+    "pi"
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "name": "add-embodied-model",
+  "private": true,
+  "version": "0.1.0",
+  "description": "One-click Pi package for adapting embodied VLA models into LoongForge with dual-env isolation and bounded precision alignment.",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/Zachary-wW/add-embodied-model#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Zachary-wW/add-embodied-model.git"
+  },
+  "keywords": [
+    "pi-package",
+    "loongforge",
+    "embodied",
+    "vla",
+    "model-adaptation",
+    "precision-alignment",
+    "claude-code",
+    "codex"
+  ],
+  "pi": {
+    "skills": [
+      "./plugins/add-embodied-model/skills"
+    ],
+    "extensions": [
+      "./plugins/add-embodied-model/pi/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  }
+}

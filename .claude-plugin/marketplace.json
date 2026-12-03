@@ -1,0 +1,16 @@
+{
+  "name": "add-embodied-model",
+  "owner": {
+    "name": "Zachary-wW",
+    "url": "https://github.com/Zachary-wW/add-embodied-model"
+  },
+  "description": "One-click plugin for adapting embodied VLA models into LoongForge with dual-env isolation and bounded precision alignment.",
+  "plugins": [
+    {
+      "name": "add-embodied-model",
+      "source": "./plugins/add-embodied-model",
+      "description": "Four-stage embodied model adaptation workflow (Prepare -> Adapt -> Validate & Align -> Report) anchored to model-adaptation, precision-alignment, and vla-model-eval-adapter.",
+      "version": "0.1.0"
+    }
+  ]
+}

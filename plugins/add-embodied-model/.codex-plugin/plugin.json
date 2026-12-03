@@ -1,0 +1,38 @@
+{
+  "name": "add-embodied-model",
+  "version": "0.1.0",
+  "description": "Adapt upstream embodied VLA models into LoongForge with read-only base repo guards, dual-env isolation, and precision-alignment checks.",
+  "author": {
+    "name": "Zachary-wW",
+    "url": "https://github.com/Zachary-wW/add-embodied-model"
+  },
+  "homepage": "https://github.com/Zachary-wW/add-embodied-model",
+  "repository": "https://github.com/Zachary-wW/add-embodied-model",
+  "license": "Apache-2.0",
+  "keywords": [
+    "loongforge",
+    "embodied",
+    "vla",
+    "model-adaptation",
+    "precision-alignment",
+    "codex"
+  ],
+  "skills": "./skills/",
+  "hooks": "./hooks/codex-hooks.json",
+  "interface": {
+    "displayName": "Add Embodied Model",
+    "shortDescription": "Port and precision-align embodied VLA models into LoongForge",
+    "longDescription": "Four-stage workflow (Prepare, Adapt, Validate & Align, Report) bundling model-adaptation, precision-alignment, and vla-model-eval-adapter with dual-env offline comparison and read-only base repo guards.",
+    "developerName": "Zachary-wW",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Adapt an embodied VLA model into LoongForge with $add-embodied-model."
+    ],
+    "websiteURL": "https://github.com/Zachary-wW/add-embodied-model"
+  }
+}
